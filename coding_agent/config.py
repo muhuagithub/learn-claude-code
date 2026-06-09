@@ -20,6 +20,9 @@ class AgentConfig:
     max_iterations: int = 8
     keep_last_messages: int = 14
     max_tool_output_chars: int = 4000
+    max_summary_chars: int = 2500
+    max_read_lines: int = 220
+    search_context_lines: int = 1
     state_dir_name: str = ".coding-agent"
 
     @property

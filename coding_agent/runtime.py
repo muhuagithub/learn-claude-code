@@ -32,6 +32,7 @@ class CodingAgent:
             self.state.refresh_summary_from_history(
                 self.messages,
                 keep_last=self.config.keep_last_messages,
+                max_chars=self.config.max_summary_chars,
             )
             response = self.provider.complete(
                 self._build_request_messages(),
@@ -138,7 +139,10 @@ class CodingAgent:
         for message in trimmed:
             copied = dict(message)
             if copied.get("role") == "tool" and isinstance(copied.get("content"), str):
-                copied["content"] = copied["content"][-self.config.max_tool_output_chars :]
+                copied["content"] = _smart_clip(
+                    copied["content"],
+                    self.config.max_tool_output_chars,
+                )
             normalized.append(copied)
         return normalized
 
@@ -149,10 +153,11 @@ class CodingAgent:
             "目标：帮助用户做代码问答、代码检索、修改建议和简单任务执行。\n"
             "规则：\n"
             "1. 先读再改；不知道时先搜索与读取上下文。\n"
-            "2. 如需修改文件，只能使用 propose_patch 生成预览，不能宣称已经修改成功。\n"
-            "3. 生成 patch 后，明确要求用户运行 /approve 或 /reject。\n"
-            "4. run_shell 只用于非破坏性命令；若命令失败，要结合 exit_code 和输出继续分析。\n"
-            "5. 回答尽量引用文件路径与行号范围。\n\n"
+            "2. 涉及修改或命令执行时，先给出一句话短计划，再调用工具。\n"
+            "3. 如需修改文件，只能使用 propose_patch 生成预览，不能宣称已经修改成功。\n"
+            "4. 生成 patch 后，明确要求用户运行 /approve 或 /reject。\n"
+            "5. run_shell 只用于非破坏性命令；若命令失败，要结合 exit_code 和输出继续分析。\n"
+            "6. 回答尽量引用文件路径与行号范围。\n\n"
             f"{self.state.context_block()}"
         )
 
@@ -185,3 +190,14 @@ def main() -> None:
     config = load_config(Path(args.repo))
     agent = CodingAgent(config=config, verbose=True)
     agent.repl()
+
+
+def _smart_clip(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    if limit < 80:
+        return text[:limit]
+    head = text[: limit // 2]
+    tail = text[-(limit // 3) :]
+    omitted = len(text) - len(head) - len(tail)
+    return f"{head}\n... [omitted {omitted} chars] ...\n{tail}"

@@ -105,6 +105,7 @@ class WorkspaceTools:
                             "query": {"type": "string"},
                             "path": {"type": "string"},
                             "glob": {"type": "string"},
+                            "context_lines": {"type": "integer", "minimum": 0, "maximum": 5},
                             "max_results": {"type": "integer", "minimum": 1, "maximum": 100},
                         },
                         "required": ["query"],
@@ -130,16 +131,20 @@ class WorkspaceTools:
                 "type": "function",
                 "function": {
                     "name": "propose_patch",
-                    "description": "Create a patch preview for a single exact text replacement or a new file. Do not claim success before the user runs /approve.",
+                    "description": "Create a patch preview. Modes: replace exact text, rewrite entire file, or append to end. Do not claim success before the user runs /approve.",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "path": {"type": "string"},
                             "old_text": {"type": "string"},
                             "new_text": {"type": "string"},
+                            "mode": {
+                                "type": "string",
+                                "enum": ["replace", "rewrite", "append"],
+                            },
                             "rationale": {"type": "string"},
                         },
-                        "required": ["path", "old_text", "new_text"],
+                        "required": ["path", "new_text"],
                     },
                 },
             },
@@ -194,6 +199,8 @@ class WorkspaceTools:
         lines = text.splitlines()
         if end_line < start_line:
             raise ValueError("end_line must be >= start_line")
+        if (end_line - start_line + 1) > self.config.max_read_lines:
+            end_line = start_line + self.config.max_read_lines - 1
         start_index = max(start_line - 1, 0)
         end_index = min(end_line, len(lines))
         rendered = [
@@ -202,7 +209,10 @@ class WorkspaceTools:
         ]
         self.state.track_file(path)
         header = f"{path} ({len(lines)} lines)"
-        return header + ("\n" + "\n".join(rendered) if rendered else "\n<empty file>")
+        body = "\n".join(rendered) if rendered else "<empty file>"
+        if end_index < len(lines):
+            body += f"\n... ({len(lines) - end_index} more lines not shown)"
+        return header + "\n" + body
 
     def list_dir(self, path: str = ".", limit: int = 200) -> str:
         target = self.safe_path(path)
@@ -248,13 +258,27 @@ class WorkspaceTools:
         query: str,
         path: str = ".",
         glob: str | None = None,
+        context_lines: int | None = None,
         max_results: int = 20,
     ) -> str:
         target = self.safe_path(path)
         self.state.track_search(f"{path}:{query}")
+        context = self.config.search_context_lines if context_lines is None else context_lines
         if shutil.which("rg"):
-            return self._search_with_rg(query, target, glob=glob, max_results=max_results)
-        return self._search_with_python(query, target, glob=glob, max_results=max_results)
+            return self._search_with_rg(
+                query,
+                target,
+                glob=glob,
+                context_lines=context,
+                max_results=max_results,
+            )
+        return self._search_with_python(
+            query,
+            target,
+            glob=glob,
+            context_lines=context,
+            max_results=max_results,
+        )
 
     def run_shell(self, command: str, timeout_sec: int | None = None) -> str:
         lowered = command.lower()
@@ -309,23 +333,30 @@ class WorkspaceTools:
     def propose_patch(
         self,
         path: str,
-        old_text: str,
         new_text: str,
+        old_text: str = "",
+        mode: str = "replace",
         rationale: str = "",
     ) -> str:
         file_path = self.safe_path(path)
         original_content = ""
+        if mode not in {"replace", "rewrite", "append"}:
+            raise ValueError("mode must be one of: replace, rewrite, append")
         if file_path.exists():
             original_content = file_path.read_text(encoding="utf-8", errors="ignore")
-            if not old_text:
-                raise ValueError("old_text is required for existing files")
-            if old_text not in original_content:
+        else:
+            if mode == "replace" and old_text:
+                raise ValueError("cannot replace text in a file that does not exist")
+        if mode == "replace":
+            if file_path.exists() and not old_text:
+                raise ValueError("old_text is required for replace mode on existing files")
+            if old_text and old_text not in original_content:
                 raise ValueError("old_text not found in target file")
             updated_content = original_content.replace(old_text, new_text, 1)
-        else:
-            if old_text:
-                raise ValueError("new files must use empty old_text")
+        elif mode == "rewrite":
             updated_content = new_text
+        else:
+            updated_content = original_content + new_text
         if updated_content == original_content:
             raise ValueError("patch is empty")
         diff = "\n".join(
@@ -344,9 +375,11 @@ class WorkspaceTools:
             diff=diff,
             rationale=rationale,
         )
-        preview, truncated = _tail_text(diff, self.config.max_tool_output_chars)
+        preview = _smart_clip_text(diff or "(empty diff)", self.config.max_tool_output_chars)
+        truncated = len(preview) < len(diff or "(empty diff)")
         lines = [
             f"Patch staged for {path}.",
+            f"Mode: {mode}.",
             "Do not say the file was changed yet. Ask the user to review and run /approve.",
         ]
         if rationale:
@@ -362,6 +395,7 @@ class WorkspaceTools:
         query: str,
         target: Path,
         glob: str | None,
+        context_lines: int,
         max_results: int,
     ) -> str:
         command = [
@@ -370,6 +404,8 @@ class WorkspaceTools:
             "--no-heading",
             "--color",
             "never",
+            "--context",
+            str(context_lines),
             "--max-count",
             str(max_results),
         ]
@@ -383,15 +419,24 @@ class WorkspaceTools:
             text=True,
         )
         if completed.returncode not in {0, 1}:
-            return self._search_with_python(query, target, glob=glob, max_results=max_results)
+            return self._search_with_python(
+                query,
+                target,
+                glob=glob,
+                context_lines=context_lines,
+                max_results=max_results,
+            )
         output = completed.stdout.strip()
-        return output or "No matches found."
+        if not output:
+            return "No matches found."
+        return _smart_clip_text(output, self.config.max_tool_output_chars)
 
     def _search_with_python(
         self,
         query: str,
         target: Path,
         glob: str | None,
+        context_lines: int,
         max_results: int,
     ) -> str:
         results: list[str] = []
@@ -406,10 +451,17 @@ class WorkspaceTools:
                 continue
             for line_number, line in enumerate(lines, start=1):
                 if query in line:
-                    results.append(f"{relative}:{line_number}:{line.strip()}")
+                    results.append(
+                        _render_search_snippet(
+                            relative,
+                            lines,
+                            line_number=line_number,
+                            context_lines=context_lines,
+                        )
+                    )
                     if len(results) >= max_results:
-                        return "\n".join(results)
-        return "\n".join(results) if results else "No matches found."
+                        return "\n--\n".join(results)
+        return "\n--\n".join(results) if results else "No matches found."
 
 
 def _iter_files(root: Path):
@@ -426,3 +478,29 @@ def _tail_text(text: str, limit: int) -> tuple[str, bool]:
     if len(normalized) <= limit:
         return normalized, False
     return normalized[-limit:], True
+
+
+def _smart_clip_text(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    if limit < 120:
+        return text[:limit]
+    head = text[: limit // 2]
+    tail = text[-(limit // 3) :]
+    omitted = len(text) - len(head) - len(tail)
+    return f"{head}\n... [omitted {omitted} chars] ...\n{tail}"
+
+
+def _render_search_snippet(
+    relative: Path,
+    lines: list[str],
+    line_number: int,
+    context_lines: int,
+) -> str:
+    start = max(line_number - context_lines, 1)
+    end = min(line_number + context_lines, len(lines))
+    rendered = [f"{relative}:{line_number}"]
+    for current in range(start, end + 1):
+        prefix = ">" if current == line_number else " "
+        rendered.append(f"{prefix} {current:>4} | {lines[current - 1]}")
+    return "\n".join(rendered)

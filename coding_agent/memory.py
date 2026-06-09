@@ -58,19 +58,40 @@ class SessionState:
         self,
         messages: list[dict[str, Any]],
         keep_last: int = 12,
+        max_chars: int = 2500,
     ) -> None:
         if len(messages) <= keep_last:
             return
         older_messages = messages[:-keep_last]
+        goals: list[str] = []
+        conclusions: list[str] = []
+        for message in older_messages[-24:]:
+            role = message.get("role")
+            if role == "user":
+                text = _normalize_message_text(message.get("content"))
+                if text:
+                    goals.append(text[:180])
+            elif role == "assistant":
+                text = _normalize_message_text(message.get("content"))
+                if not text and message.get("tool_calls"):
+                    tool_names = [
+                        str(item.get("function", {}).get("name", "tool"))
+                        for item in message.get("tool_calls", [])
+                        if isinstance(item, dict)
+                    ]
+                    if tool_names:
+                        conclusions.append(f"used tools: {', '.join(tool_names[:4])}")
+                    continue
+                if text:
+                    conclusions.append(text[:180])
         lines: list[str] = []
-        for message in older_messages[-12:]:
-            if message.get("role") not in {"user", "assistant"}:
-                continue
-            text = _normalize_message_text(message.get("content"))
-            if not text:
-                continue
-            lines.append(f"{message['role']}: {text[:200]}")
-        self.summary = "\n".join(lines)[-2500:]
+        if goals:
+            lines.append("recent_goals:")
+            lines.extend(f"- {item}" for item in goals[-6:])
+        if conclusions:
+            lines.append("recent_progress:")
+            lines.extend(f"- {item}" for item in conclusions[-6:])
+        self.summary = "\n".join(lines)[-max_chars:]
 
     def context_block(self) -> str:
         lines = [

@@ -38,6 +38,8 @@ description: |
   - `search_code`
   - `run_shell`
   - `propose_patch`
+- `read_file` / `search_code` 具备基础片段裁剪能力
+- `propose_patch` 支持 `replace` / `rewrite` / `append` 三种预览模式
 - `.coding-agent/session.json` 持久化会话摘要、最近文件、最近搜索、最近命令结果、待确认 patch
 - CLI 命令：
   - `/status`
